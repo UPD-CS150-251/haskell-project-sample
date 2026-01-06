@@ -10,7 +10,7 @@ extra-doc-files: CHANGELOG.md
 common warnings
     ghc-options: -Wall
 
-executable attempt2
+executable attempt3
     import:           warnings
     main-is:          Main.hs
     build-depends:    base ^>=4.21.0.0, miso, containers, jsaddle, websockets, aeson, text, bytestring, network

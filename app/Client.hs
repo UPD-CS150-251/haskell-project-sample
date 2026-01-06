@@ -8,6 +8,7 @@ module Client where
 import qualified Miso as M
 import qualified Miso.Html as H
 import qualified Miso.Html.Property as P
+import qualified Miso.WebSocket as WS
 
 import Miso.CSS (Color (..))
 import qualified Miso.Canvas as Canvas
@@ -19,20 +20,8 @@ import qualified Language.Javascript.JSaddle as JSaddle
 import qualified Miso.CSS as CSS
 import Miso.Canvas (TextAlignType (TextAlignCenter))
 
-import Control.Concurrent (MVar, forkIO, newEmptyMVar, putMVar, readMVar, threadDelay)
-import Control.Monad (forever)
-import Control.Monad.IO.Class (liftIO)
-import Network.Socket (withSocketsDo)
-import qualified Network.WebSockets as WS
-
 import qualified Common
 import Data.Foldable (forM_)
-import Data.Functor (void)
-import qualified Data.Text as T
-import GHC.IO (unsafePerformIO)
-
-connMVar :: MVar WS.Connection
-connMVar = unsafePerformIO newEmptyMVar
 
 screenWidth :: Double
 screenWidth = 300
@@ -45,40 +34,18 @@ squareSize = 40
 
 mainClient :: String -> Int -> IO ()
 mainClient ip port = do
-  liftIO $ void $ forkIO $ do
-    withSocketsDo $ WS.runClient ip port "/" $ \conn -> do
-      putStrLn "Connected!"
-      putMVar connMVar conn
-      let waitForever = threadDelay maxBound
-      waitForever
-
   putStrLn "Starting game..."
   M.run $ M.startApp app
  where
+  url = "ws://" <> M.ms ip <> ":" <> M.ms port
+
   app =
     (M.component initModel update view)
-      { M.initialAction = Just MsgGetTime
+      { M.initialAction = Just (MsgStartConnection url)
       , M.subs =
           [ M.keyboardSub handleKey
-          , testSub
           ]
       }
-
-testSub :: M.Sub Msg
-testSub dispatch = do
-  dispatch MsgNoOp
-
-  JSaddle.liftJSM $ forever $ do
-    conn <- M.liftIO $ readMVar connMVar
-    raw <- M.liftIO $ WS.receiveData conn
-    M.liftIO $ putStrLn $ "Got raw: " <> T.unpack raw
-
-    case Common.textToViewData raw of
-      Just viewData ->
-        dispatch (MsgUpdateViewData viewData)
-      Nothing -> do
-        M.liftIO $ putStrLn $ "ERROR: Cannot parse " <> T.unpack raw
-        dispatch MsgNoOp
 
 data CanvasState = CanvasState
   { poring1 :: M.Image
@@ -129,36 +96,51 @@ handleKey intSet =
 data Model = Model
   { viewData :: Maybe Common.ViewData
   , keyState :: Common.KeyState
+  , websocket :: WS.WebSocket
   }
-  deriving (Show, Eq)
+  deriving (Eq)
 
 initModel :: Model
 initModel =
   Model
     { viewData = Nothing
     , keyState = Common.defaultKeyState
+    , websocket = WS.emptyWebSocket
     }
 
 data Msg
-  = MsgGetTime
+  = MsgStartConnection M.MisoString
+  | MsgOnOpen WS.WebSocket
+  | MsgOnClosed WS.Closed
+  | MsgOnMessage Common.ViewData
+  | MsgOnError M.MisoString
+  | MsgGetTime
   | MsgSetTime Double
   | MsgUpdateKeyState Common.KeyState
-  | MsgUpdateViewData Common.ViewData
   | MsgNoOp
-  deriving (Show, Eq)
+  deriving (Eq)
 
 sendClientInput :: Model -> M.Transition Model Msg
 sendClientInput model =
-  M.io_ $ M.liftIO $ do
-    conn <- readMVar connMVar
-
-    WS.sendTextData
-      conn
-      ( Common.clientInputToText
-          (Common.ClientInput{Common.keyState = model.keyState})
-      )
+  WS.sendJSON
+    model.websocket
+    Common.ClientInput{Common.keyState = model.keyState}
 
 update :: Msg -> M.Transition Model Msg
+---
+update (MsgStartConnection url) = do
+  WS.connectJSON url MsgOnOpen MsgOnClosed MsgOnMessage MsgOnError
+  M.issue MsgGetTime
+---
+update (MsgOnOpen websocket) = do
+  M.modify $ \model -> model{websocket}
+---
+update (MsgOnClosed _) = pure ()
+---
+update (MsgOnMessage viewData) = do
+  M.modify $ \model -> model{viewData = Just viewData}
+---
+update (MsgOnError _) = pure ()
 ---
 update MsgGetTime = do
   M.io $ do
@@ -185,13 +167,11 @@ update (MsgSetTime _) = do
   M.issue MsgGetTime
 ---
 update (MsgUpdateKeyState keyState) = do
+  M.io_ $ M.liftIO $ print keyState
   M.modify $ \model -> model{keyState = keyState}
 
   model <- M.get
   sendClientInput model
----
-update (MsgUpdateViewData viewData) = do
-  M.modify $ \model -> model{viewData = Just viewData}
 ---
 update MsgNoOp = do
   pure ()
@@ -200,7 +180,7 @@ view :: Model -> M.View Model Msg
 view model =
   H.div_
     []
-    [ H.textarea_ [P.rows_ "20", P.cols_ "40"] [M.text $ M.ms $ show model]
+    [ H.textarea_ [P.rows_ "20", P.cols_ "40"] [M.text "Model cannot implement Show due to containing WS.WebSocket"]
     , H.br_ []
     , Canvas.canvas
         [ P.width_ (M.ms screenWidth)
